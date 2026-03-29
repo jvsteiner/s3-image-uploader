@@ -63,6 +63,7 @@ interface S3UploaderSettings {
 	maxImageCompressionSize: number;
 	imageCompressionQuality: number;
 	maxImageWidthOrHeight: number;
+	compressToWebp: boolean;
 	ignorePattern: string;
 	disableAutoUploadOnCreate: boolean;
 }
@@ -92,6 +93,7 @@ const DEFAULT_SETTINGS: S3UploaderSettings = {
 	maxImageCompressionSize: 1,
 	imageCompressionQuality: 0.7,
 	maxImageWidthOrHeight: 4096,
+	compressToWebp: false,
 	ignorePattern: "",
 	disableAutoUploadOnCreate: false,
 };
@@ -235,21 +237,46 @@ export default class S3UploaderPlugin extends Plugin {
 		return urlString;
 	}
 
-	async compressImage(file: File): Promise<ArrayBuffer> {
-		const compressedFile = await imageCompression(file, {
+	async compressImage(
+		file: File,
+		baseName?: string,
+		originalExt?: string,
+	): Promise<{ buffer: ArrayBuffer; newFileName: string; type: string }> {
+		const options: Parameters<typeof imageCompression>[1] = {
 			useWebWorker: false,
 			maxWidthOrHeight: this.settings.maxImageWidthOrHeight,
 			maxSizeMB: this.settings.maxImageCompressionSize,
 			initialQuality: this.settings.imageCompressionQuality,
-		});
+		};
+
+		if (this.settings.compressToWebp) {
+			options.fileType = "image/webp";
+		}
+
+		const compressedFile = await imageCompression(file, options);
 
 		const fileBuffer = await compressedFile.arrayBuffer();
-		const originalSize = filesize(file.size); // Input file size
+		const originalSize = filesize(file.size);
 		const newSize = filesize(compressedFile.size);
 
 		new Notice(`Image compressed from ${originalSize} to ${newSize}`);
 
-		return fileBuffer;
+		// Generate new filename with webp extension if converting to webp
+		const fallbackExt = file.name.split(".").pop() || "";
+		const resolvedExt = (originalExt || fallbackExt).replace(/^\./, "");
+		const newExt = this.settings.compressToWebp ? "webp" : resolvedExt;
+		const resolvedBaseName =
+			baseName ??
+			(file.name.substring(0, file.name.lastIndexOf(".")) || file.name);
+		const newFileName = newExt
+			? `${resolvedBaseName}.${newExt}`
+			: resolvedBaseName;
+
+		return {
+			buffer: fileBuffer,
+			newFileName,
+			type: this.settings.compressToWebp ? "image/webp" : file.type,
+		};
 	}
 
 	async pasteHandler(
@@ -369,29 +396,39 @@ export default class S3UploaderPlugin extends Plugin {
 				try {
 					// Upload the file
 					let url;
+					let finalFileName = newFileName;
+					let finalKey = key;
 
 					// Image compression
 					if (
 						thisType === "image" &&
 						this.settings.enableImageCompression
 					) {
-						buf = await this.compressImage(file);
-						file = new File([buf], newFileName, {
-							type: file.type,
+					const originalExt = file.name.split(".").pop() || "";
+					const compressionResult = await this.compressImage(
+						file,
+						digest,
+						originalExt,
+					);
+						buf = compressionResult.buffer;
+						finalFileName = compressionResult.newFileName;
+						finalKey = folder ? `${folder}/${finalFileName}` : finalFileName;
+						file = new File([buf], finalFileName, {
+							type: compressionResult.type,
 						});
 					}
 
 					if (!localUpload) {
-						url = await this.uploadFile(file, key);
+						url = await this.uploadFile(file, finalKey);
 					} else {
 						await this.app.vault.adapter.writeBinary(
-							key,
+							finalKey,
 							new Uint8Array(buf),
 						);
 						url =
 							this.app.vault.adapter instanceof FileSystemAdapter
-								? this.app.vault.adapter.getFilePath(key)
-								: key;
+								? this.app.vault.adapter.getFilePath(finalKey)
+								: finalKey;
 					}
 
 					// Generate the markdown
@@ -593,6 +630,7 @@ class S3UploaderSettingTab extends PluginSettingTab {
 	private compressionSizeSettings: Setting;
 	private compressionQualitySettings: Setting;
 	private compressionDimensionSettings: Setting;
+	private compressToWebpSettings: Setting;
 
 	constructor(app: App, plugin: S3UploaderPlugin) {
 		super(app, plugin);
@@ -607,7 +645,8 @@ class S3UploaderSettingTab extends PluginSettingTab {
 		if (
 			this.compressionSizeSettings &&
 			this.compressionQualitySettings &&
-			this.compressionDimensionSettings
+			this.compressionDimensionSettings &&
+			this.compressToWebpSettings
 		) {
 			const displayStyle = show ? "" : "none";
 			this.compressionSizeSettings.settingEl.style.display = displayStyle;
@@ -615,6 +654,7 @@ class S3UploaderSettingTab extends PluginSettingTab {
 				displayStyle;
 			this.compressionDimensionSettings.settingEl.style.display =
 				displayStyle;
+			this.compressToWebpSettings.settingEl.style.display = displayStyle;
 		}
 	}
 
@@ -998,6 +1038,34 @@ class S3UploaderSettingTab extends PluginSettingTab {
 						await this.plugin.saveSettings();
 					}),
 			);
+
+		this.compressToWebpSettings = new Setting(containerEl)
+			.setName("Compression Format")
+			.setDesc(
+				"Choose the output format after compression. Default keeps the original format to avoid breaking changes.",
+			)
+			.addDropdown((dropdown) => {
+				dropdown.addOption("original", "Original (keep format)");
+				dropdown.addOption("webp", "WebP");
+				dropdown.setValue(
+					this.plugin.settings.compressToWebp ? "webp" : "original",
+				);
+				dropdown.onChange(async (value) => {
+					this.plugin.settings.compressToWebp = value === "webp";
+					await this.plugin.saveSettings();
+				});
+			});
+
+		// Indent compression-related settings
+		const compressionIndent = "20px";
+		this.compressionSizeSettings.settingEl.style.marginLeft =
+			compressionIndent;
+		this.compressionQualitySettings.settingEl.style.marginLeft =
+			compressionIndent;
+		this.compressionDimensionSettings.settingEl.style.marginLeft =
+			compressionIndent;
+		this.compressToWebpSettings.settingEl.style.marginLeft =
+			compressionIndent;
 
 		// Set initial visibility based on current settings
 		this.toggleCompressionSettings(
