@@ -12,6 +12,7 @@ import {
 	requestUrl,
 	TFile,
 	MarkdownView,
+	Menu,
 } from "obsidian";
 import { HttpRequest, HttpResponse } from "@aws-sdk/protocol-http";
 import { HttpHandlerOptions } from "@aws-sdk/types";
@@ -66,6 +67,7 @@ interface S3UploaderSettings {
 	ignorePattern: string;
 	disableAutoUploadOnCreate: boolean;
 	deleteRemoteFilesOnLinkRemoval: boolean;
+	cacheLimitMB: number;
 }
 
 const DEFAULT_SETTINGS: S3UploaderSettings = {
@@ -96,6 +98,7 @@ const DEFAULT_SETTINGS: S3UploaderSettings = {
 	ignorePattern: "",
 	disableAutoUploadOnCreate: false,
 	deleteRemoteFilesOnLinkRemoval: true,
+	cacheLimitMB: 1024,
 };
 
 export default class S3UploaderPlugin extends Plugin {
@@ -317,19 +320,58 @@ export default class S3UploaderPlugin extends Plugin {
 
 			const uploads = files.map(async (file) => {
 				let thisType = "";
-				if (file.type.match(/video.*/) && uploadVideo) {
-					thisType = "video";
-				} else if (file.type.match(/audio.*/) && uploadAudio) {
-					thisType = "audio";
-				} else if (file.type.match(/application\/pdf/) && uploadPdf) {
-					thisType = "pdf";
-				} else if (file.type.match(/image.*/)) {
-					thisType = "image";
-				} else if (
-					file.type.match(/presentation.*/) ||
-					file.type.match(/powerpoint.*/)
+				const ext = file.name.split(".").pop()?.toLowerCase() || "";
+				const videoExts = [
+					"mp4",
+					"webm",
+					"mov",
+					"mkv",
+					"avi",
+					"flv",
+				];
+				const audioExts = [
+					"mp3",
+					"wav",
+					"flac",
+					"aac",
+					"ogg",
+					"m4a",
+				];
+				const imgExts = [
+					"png",
+					"jpg",
+					"jpeg",
+					"gif",
+					"webp",
+					"svg",
+					"bmp",
+					"ico",
+					"avif",
+				];
+				if (
+					(file.type.match(/video.*/) || videoExts.includes(ext)) &&
+					uploadVideo
 				) {
-					thisType = "ppt";
+					thisType = "video";
+				} else if (
+					(file.type.match(/audio.*/) || audioExts.includes(ext)) &&
+					uploadAudio
+				) {
+					thisType = "audio";
+				} else if (
+					(file.type.match(/application\/pdf/) || ext === "pdf") &&
+					uploadPdf
+				) {
+					thisType = "pdf";
+				} else if (
+					file.type.match(/image.*/) ||
+					imgExts.includes(ext)
+				) {
+					thisType = "image";
+				} else {
+					// any other file type (docs, sheets, archives, ...):
+					// uploaded to docs/, plain link, no preview
+					thisType = "file";
 				}
 				if (!thisType) {
 					return;
@@ -357,9 +399,9 @@ export default class S3UploaderPlugin extends Plugin {
 				video: "videos",
 				audio: "audio",
 				pdf: "pdfs",
-				ppt: "docs",
 			};
-			const typeFolder = typeFolderMap[thisType] ?? "files";
+			// any other file type (docs/sheets/archives/...) goes to docs/
+			const typeFolder = typeFolderMap[thisType] ?? "docs";
 
 			folder = folder
 				.replace("${year}", currentDate.getFullYear().toString())
@@ -394,9 +436,45 @@ export default class S3UploaderPlugin extends Plugin {
 						});
 					}
 
-					if (!localUpload) {
+				if (!localUpload) {
+					if (!(await this.isRemoteReachable())) {
+						// offline: stage directly, no need to wait for the
+						// S3 request to time out
+						await this.stagePendingUpload({
+						key,
+						filename: newFileName,
+						data: buf,
+						thisType,
+						contentType: file.type,
+						originalName: file.name,
+					});
+						return `![[pending-uploads/${newFileName}]]`;
+					}
+					try {
 						url = await this.uploadFile(file, key);
-					} else {
+					} catch (uploadErr) {
+						// network dropped mid-upload (or failed upload):
+						// stage the file locally, insert a native local embed
+						// and queue for retry
+						try {
+							await this.stagePendingUpload({
+								key,
+								filename: newFileName,
+								data: buf,
+								thisType,
+								contentType: file.type,
+							});
+							return `![[pending-uploads/${newFileName}]]`;
+						} catch (stageErr) {
+							console.error(
+								"[S3OP] stage failed:",
+								stageErr,
+								(stageErr as Error)?.stack,
+							);
+							return `Error uploading file: ${(uploadErr as Error).message}`;
+						}
+					}
+				} else {
 						await this.app.vault.adapter.writeBinary(
 							key,
 							new Uint8Array(buf),
@@ -408,7 +486,7 @@ export default class S3UploaderPlugin extends Plugin {
 					}
 
 					// Generate the markdown
-					return wrapFileDependingOnType(url, thisType, "");
+					return wrapFileDependingOnType(url, thisType, "", file.name);
 				} catch (error) {
 					console.error(error);
 					return `Error uploading file: ${error.message}`;
@@ -620,54 +698,58 @@ export default class S3UploaderPlugin extends Plugin {
 		this.mediaUrlCache.set(url, value);
 	}
 
-	private maybeProxyMedia(el: HTMLMediaElement) {
+	private async maybeProxyMedia(el: HTMLMediaElement) {
 		const src = el.getAttribute("src") || "";
 		if (!/^https?:\/\//i.test(src)) return;
 		if (el.dataset.s3upMediaProxy) return;
 		el.dataset.s3upMediaProxy = "1";
-		const cached = this.mediaUrlCache.get(src);
-		if (cached) {
-			console.log("[S3PDF] media proxy cached hit:", src.slice(0, 90));
-			el.src = cached;
+		this.attachDownloadMenu(el, src);
+		const applyBlob = (buf: ArrayBuffer, mime: string) => {
+			const blob = new Blob([buf], { type: mime });
+			const objectUrl = URL.createObjectURL(blob);
+			this.cacheMediaUrl(src, objectUrl);
+			el.src = objectUrl;
 			el.load?.();
-			return;
-		}
-		console.log("[S3PDF] media proxy start:", src.slice(0, 90));
-		const ext = src.split(".").pop()?.toLowerCase() || "";
-		const mimeMap: Record<string, string> = {
-			mp4: "video/mp4",
-			webm: "video/webm",
-			mov: "video/quicktime",
-			mkv: "video/x-matroska",
-			mp3: "audio/mpeg",
-			m4a: "audio/mp4",
-			wav: "audio/wav",
-			ogg: "audio/ogg",
-			flac: "audio/flac",
-			aac: "audio/aac",
 		};
-		requestUrl({ url: src, method: "GET" })
-			.then((resp) => {
-				const mime =
-					mimeMap[ext] ||
-					resp.headers["content-type"] ||
-					"application/octet-stream";
-				console.log(
-					"[S3PDF] media proxy done:",
-					resp.status,
-					resp.arrayBuffer.byteLength,
-					"bytes,",
-					mime,
-				);
-				const blob = new Blob([resp.arrayBuffer], { type: mime });
-				const objectUrl = URL.createObjectURL(blob);
-				this.cacheMediaUrl(src, objectUrl);
-				el.src = objectUrl;
+		try {
+			const cached = this.mediaUrlCache.get(src);
+			if (cached) {
+				console.log("[S3PDF] media proxy cached hit:", src.slice(0, 90));
+				el.src = cached;
 				el.load?.();
-			})
-			.catch((e) =>
-				console.error("[S3PDF] media proxy failed:", e),
+				return;
+			}
+			// disk cache first - works fully offline
+			const disk = await this.readCache(src);
+			if (disk) {
+				console.log("[S3PDF] media cache hit:", src.slice(0, 90));
+				applyBlob(disk, this.mimeFromUrl(src, "audio/mpeg"));
+				return;
+			}
+			console.log("[S3PDF] media proxy start:", src.slice(0, 90));
+			const buf = await this.fetchRemote(src);
+			const ext = src.split(".").pop()?.toLowerCase() || "";
+			const mimeMap: Record<string, string> = {
+				mp3: "audio/mpeg",
+				m4a: "audio/mp4",
+				wav: "audio/wav",
+				ogg: "audio/ogg",
+				flac: "audio/flac",
+				aac: "audio/aac",
+			};
+			const mime =
+				mimeMap[ext] || this.mimeFromUrl(src, "audio/mpeg");
+			console.log(
+				"[S3PDF] media proxy done:",
+				buf.byteLength,
+				"bytes,",
+				mime,
 			);
+			await this.writeCache(src, buf);
+			applyBlob(buf, mime);
+		} catch (e) {
+			console.error("[S3PDF] media proxy failed:", e);
+		}
 	}
 
 	private arrayBufferToBase64(buf: ArrayBuffer): string {
@@ -683,38 +765,46 @@ export default class S3UploaderPlugin extends Plugin {
 		return btoa(binary);
 	}
 
-	private maybeProxyImage(img: HTMLImageElement) {
+	private async maybeProxyImage(img: HTMLImageElement) {
 		const src = img.getAttribute("src") || "";
 		if (!/^https?:\/\//i.test(src)) return;
 		if (img.dataset.s3upImgProxy) return;
 		img.dataset.s3upImgProxy = "1";
-		const cached = this.mediaUrlCache.get(src);
-		if (cached) {
-			img.src = cached;
-			return;
-		}
-		console.log("[S3PDF] img proxy start:", src.slice(0, 90));
-		requestUrl({ url: src, method: "GET" })
-			.then((resp) => {
-				const bytes = resp.arrayBuffer.byteLength;
-				if (bytes > 15 * 1024 * 1024) {
-					console.warn(
-						"[S3PDF] img too large to proxy:",
-						bytes,
-					);
-					return;
-				}
-				const mime = resp.headers["content-type"] || "image/png";
-				// CSP allows img-src app: data: - use a data URL
-				const dataUrl =
-					"data:" + mime + ";base64," + this.arrayBufferToBase64(resp.arrayBuffer);
+		this.attachDownloadMenu(img, src);
+		try {
+			let dataUrl = this.mediaUrlCache.get(src);
+			if (dataUrl) {
+				img.src = dataUrl;
+				return;
+			}
+			// disk cache first - works fully offline
+			const disk = await this.readCache(src);
+			if (disk) {
+				dataUrl = this.toDataUrl(
+					disk,
+					this.mimeFromUrl(src, "image/png"),
+				);
+				console.log("[S3PDF] img cache hit:", src.slice(0, 90));
 				this.cacheMediaUrl(src, dataUrl);
 				img.src = dataUrl;
-				console.log("[S3PDF] img proxy done:", bytes, "bytes");
-			})
-			.catch((e) =>
-				console.error("[S3PDF] img proxy failed:", e),
-			);
+				return;
+			}
+			console.log("[S3PDF] img proxy start:", src.slice(0, 90));
+			const buf = await this.fetchRemote(src);
+			const bytes = buf.byteLength;
+			if (bytes > 15 * 1024 * 1024) {
+				console.warn("[S3PDF] img too large to proxy:", bytes);
+				return;
+			}
+			await this.writeCache(src, buf);
+			const mime = this.mimeFromUrl(src, "image/png");
+			dataUrl = this.toDataUrl(buf, mime);
+			this.cacheMediaUrl(src, dataUrl);
+			img.src = dataUrl;
+			console.log("[S3PDF] img proxy done:", bytes, "bytes");
+		} catch (e) {
+			console.error("[S3PDF] img proxy failed:", e);
+		}
 	}
 
 	private swapVideoToIframe(el: HTMLVideoElement, src: string) {
@@ -722,14 +812,37 @@ export default class S3UploaderPlugin extends Plugin {
 		// A sandboxed iframe navigation is not subject to the page CSP, so
 		// the native Chromium media player streams the file with Range
 		// support (no full download needed before playback).
+		const box = document.createElement("div");
+		box.className = "s3up-video-box";
+		box.style.cssText = "max-width:900px;margin:0 auto;";
+		const bar = document.createElement("div");
+		bar.className = "s3up-video-bar";
+		bar.style.cssText =
+			"display:flex;justify-content:space-between;align-items:center;font-size:0.85em;color:var(--text-muted);padding:2px 4px;";
+		const nameEl = document.createElement("span");
+		nameEl.textContent = decodeURIComponent(
+			src.split("/").pop() || "",
+		);
+		nameEl.style.cssText =
+			"overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+		const dlBtn = document.createElement("button");
+		dlBtn.textContent = "⬇ 下载";
+		dlBtn.title = "Download (choose path & rename)";
+		dlBtn.onclick = () => {
+			this.downloadAttachment(src);
+		};
+		bar.appendChild(nameEl);
+		bar.appendChild(dlBtn);
 		const iframe = document.createElement("iframe");
 		iframe.src = src;
 		iframe.setAttribute("allow", "autoplay; fullscreen");
 		iframe.setAttribute(
 			"style",
-			"width:100%;aspect-ratio:16/9;height:auto;border:0;border-radius:6px;max-width:900px;display:block;margin:0 auto;",
+			"width:100%;aspect-ratio:16/9;height:auto;border:0;border-radius:6px;display:block;",
 		);
-		el.replaceWith(iframe);
+		box.appendChild(bar);
+		box.appendChild(iframe);
+		el.replaceWith(box);
 	}
 
 	private tryStreamVideo(el: HTMLVideoElement) {
@@ -740,6 +853,7 @@ export default class S3UploaderPlugin extends Plugin {
 		if (!/^https?:\/\//i.test(src)) return;
 		if (el.dataset.s3upStream) return;
 		el.dataset.s3upStream = "1";
+		this.attachDownloadMenu(el, src);
 		// Path A: keep the remote src and let the element stream natively.
 		// If the CSP (or anything else) blocks it, fall back to an iframe.
 		let settled = false;
@@ -749,7 +863,28 @@ export default class S3UploaderPlugin extends Plugin {
 			clearTimeout(timer);
 			el.removeEventListener("error", onError);
 			if (!ok && el.isConnected) {
-				this.swapVideoToIframe(el, src);
+				// direct streaming failed (offline or blocked): try the
+				// offline disk cache first so prefetched videos play
+				// offline; only fall back to a streaming iframe without one
+				this.readCache(src)
+					.then((buf) => {
+						if (buf && el.isConnected) {
+							console.log(
+								"[S3PDF] video cache hit:",
+								src.slice(0, 90),
+							);
+							const blob = new Blob([buf], {
+								type: this.mimeFromUrl(src, "video/mp4"),
+							});
+							el.src = URL.createObjectURL(blob);
+							el.load?.();
+						} else {
+							this.swapVideoToIframe(el, src);
+						}
+					})
+					.catch(() => {
+						this.swapVideoToIframe(el, src);
+					});
 			}
 		};
 		const onError = () => settle(false);
@@ -796,11 +931,19 @@ export default class S3UploaderPlugin extends Plugin {
 				const href = anchor.getAttribute("href") || "";
 				if (
 					/^https?:\/\//i.test(href) &&
-					/\.pdf(\?|#|$)/i.test(href) &&
-					!anchor.dataset.s3upPdf
+					this.managedUrlPrefixes().some((p) =>
+						href.startsWith(p),
+					)
 				) {
-					console.log("[S3PDF] link match:", href.slice(0, 90));
-					this.renderPdfEmbed(anchor, href);
+					// every managed attachment link gets a download entry
+					this.attachDownloadMenu(anchor, href);
+					if (
+						/\.pdf(\?|#|$)/i.test(href) &&
+						!anchor.dataset.s3upPdf
+					) {
+						console.log("[S3PDF] link match:", href.slice(0, 90));
+						this.renderPdfEmbed(anchor, href);
+					}
 				}
 			} else if (el.getAttribute("src")) {
 				this.maybeRenderPdfEmbedContainer(el as HTMLElement);
@@ -884,8 +1027,17 @@ export default class S3UploaderPlugin extends Plugin {
 					}
 					data = buf;
 				} else {
-					const resp = await requestUrl({ url: source, method: "GET" });
-					data = resp.arrayBuffer;
+					// disk cache first - works fully offline
+					data = (await this.readCache(source)) as ArrayBuffer;
+					if (data) {
+						console.log(
+							"[S3PDF] pdf cache hit:",
+							source.slice(0, 90),
+						);
+					} else {
+						data = await this.fetchRemote(source);
+						await this.writeCache(source, data);
+					}
 				}
 				pdf = await lib.getDocument({
 					data: new Uint8Array(data),
@@ -914,6 +1066,13 @@ export default class S3UploaderPlugin extends Plugin {
 			openLink.textContent = "↗";
 			openLink.href = openUrl;
 			openLink.title = "Open original PDF";
+
+			const dlBtn = document.createElement("button");
+			dlBtn.textContent = "⬇";
+			dlBtn.title = "Download (choose path & rename)";
+			dlBtn.onclick = () => {
+				this.downloadAttachment(openUrl);
+			};
 
 			const updateLabel = () => {
 				label.textContent = `${pageNum} / ${totalPages}`;
@@ -982,6 +1141,7 @@ export default class S3UploaderPlugin extends Plugin {
 			toolbar.appendChild(zoomOutBtn);
 			toolbar.appendChild(zoomInBtn);
 			toolbar.appendChild(openLink);
+			toolbar.appendChild(dlBtn);
 			wrap.appendChild(toolbar);
 			wrap.appendChild(pageBox);
 
@@ -1178,13 +1338,25 @@ export default class S3UploaderPlugin extends Plugin {
 		const prev = this.contentSnapshot.get(file.path);
 		this.contentSnapshot.set(file.path, content);
 		if (prev === undefined) return; // first snapshot only
-		if (!this.settings.deleteRemoteFilesOnLinkRemoval) return;
 		if (content === prev) return;
 		const prevUrls = this.extractManagedUrls(prev);
 		const curUrls = new Set(this.extractManagedUrls(content));
-	 for (const url of prevUrls) {
-			if (!curUrls.has(url)) {
-				this.scheduleRemoteDelete(url);
+		if (this.settings.deleteRemoteFilesOnLinkRemoval) {
+			for (const url of prevUrls) {
+				if (!curUrls.has(url)) {
+					this.scheduleRemoteDelete(url);
+				}
+			}
+		}
+		// reverse diff: a URL that comes back after we deleted its remote
+		// object (e.g. the user undid the deletion) - restore the object
+		// from the local cache
+		for (const url of curUrls) {
+			if (
+				!prevUrls.includes(url) &&
+				this.deletedRemoteUrls.has(url)
+			) {
+				this.scheduleRemoteRestore(url);
 			}
 		}
 	}
@@ -1227,11 +1399,81 @@ export default class S3UploaderPlugin extends Plugin {
 				}
 				await this.deleteRemoteObject(url);
 			} catch (e) {
-				console.error("[S3DEL] failed:", e);
-				new Notice(`远程文件删除失败: ${(e as Error).message}`, 5000);
+				console.error("[S3DEL] failed (queued for retry):", e);
+				await this.enqueueOp({
+					type: "delete",
+					url,
+					queuedAt: Date.now(),
+					failCount: 0,
+					nextAttempt: Date.now() + 60 * 1000,
+				});
+				new Notice(
+					"当前无法连接服务器：删除已加入待执行队列，联网后自动完成",
+					5000,
+				);
 			}
 		}, 10000);
 		this.pendingDeletes.set(url, timer);
+	}
+
+	// URLs whose remote objects were deleted by us in this session; used
+	// to detect undo (link restored) and re-upload from the local cache
+	private deletedRemoteUrls = new Set<string>();
+	private restoreTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+	private async remoteObjectExists(url: string): Promise<boolean> {
+		try {
+			const resp = await requestUrl({
+				url,
+				method: "HEAD",
+				throw: false,
+			});
+			return resp.status >= 200 && resp.status < 300;
+		} catch (e) {
+			return false;
+		}
+	}
+
+	private scheduleRemoteRestore(url: string) {
+		if (this.restoreTimers.has(url)) return;
+		console.log(
+			"[S3RESTORE] link came back after deletion:",
+			url.slice(0, 90),
+		);
+		const timer = setTimeout(async () => {
+			this.restoreTimers.delete(url);
+			try {
+				// the link may have been removed again - verify first
+				if (!(await this.vaultContainsString(url))) return;
+				// someone/something may have re-uploaded it already
+				if (await this.remoteObjectExists(url)) return;
+				const key = this.resolveRemoteKey(url);
+				if (!key) return;
+				const buf = await this.readCache(url);
+				if (!buf) {
+					new Notice(
+						`附件已被删除且本地缓存无副本，无法恢复: ${key}`,
+						8000,
+					);
+					console.warn("[S3RESTORE] no cache copy for:", key);
+					return;
+				}
+				await this.s3.send(
+					new PutObjectCommand({
+						Bucket: this.settings.bucket,
+						Key: key,
+						Body: new Uint8Array(buf),
+						ContentType: this.mimeFromUrl(url, ""),
+					}),
+				);
+				this.deletedRemoteUrls.delete(url);
+				new Notice(`已从本地缓存恢复附件: ${key}`, 5000);
+				console.log("[S3RESTORE] restored from cache:", key);
+			} catch (e) {
+				console.error("[S3RESTORE] failed:", e);
+			}
+		}, 2000);
+		this.restoreTimers.set(url, timer);
 	}
 
 	private async deleteRemoteObject(url: string) {
@@ -1241,14 +1483,672 @@ export default class S3UploaderPlugin extends Plugin {
 			console.log("[S3DEL] skip (not a managed url):", url.slice(0, 90));
 			return;
 		}
+		// undo insurance: fetch a backup copy into the cache before
+		// deleting. Only for reasonably small files (HEAD content-length
+		// <= 10MB) - a full download for every large-video deletion would
+		// be too expensive.
+		if (!(await this.readCache(url))) {
+			try {
+				const head = await requestUrl({
+					url,
+					method: "HEAD",
+					throw: false,
+				});
+				const size = parseInt(
+					head.headers["content-length"] || "0",
+					10,
+				);
+				if (size > 0 && size <= 10 * 1024 * 1024) {
+					const buf = await this.fetchRemote(url);
+					await this.writeCache(url, buf);
+				}
+			} catch (e) {
+				// fetch failed (e.g. offline) - proceed with the delete
+			}
+		}
 		await this.s3.send(
 			new DeleteObjectCommand({
 				Bucket: this.settings.bucket,
 				Key: key,
 			}),
 		);
+		// keep the cached copy on purpose: it is the restore source if the
+		// user undoes the deletion (LRU eviction cleans it up eventually)
+		this.deletedRemoteUrls.add(url);
 		console.log("[S3DEL] deleted:", key);
 		new Notice(`已删除远程文件: ${key}`, 5000);
+	}
+
+	////////////////////////////////////////////////////////////////////////////
+	// Offline attachment cache (cache-first, size-capped LRU eviction).
+	// The cache lives under .obsidian/plugins/<id>/cache/ mirroring the S3
+	// key structure and is excluded from LiveSync hidden-file sync.
+	////////////////////////////////////////////////////////////////////////////
+
+	private get cacheDir(): string {
+		return `${this.app.vault.configDir}/plugins/${this.manifest.id}/cache`;
+	}
+
+	private cachePathForUrl(url: string): string | null {
+		const key = this.resolveRemoteKey(url);
+		if (!key) return null;
+		return `${this.cacheDir}/${key}`;
+	}
+
+	private async ensureCacheDir(dirPath: string): Promise<void> {
+		const adapter = this.app.vault.adapter;
+		let cur = "";
+		for (const part of dirPath.split("/")) {
+			cur = cur ? `${cur}/${part}` : part;
+			if (!(await adapter.exists(cur))) {
+				try {
+					await adapter.mkdir(cur);
+				} catch (e) {
+					// may already exist (race) - ignore
+				}
+			}
+		}
+	}
+
+	private lastCacheEnforce = 0;
+	private inflightFetches = new Map<string, Promise<ArrayBuffer>>();
+
+	// shared download entry with in-flight de-duplication: several DOM
+	// elements (reading mode + live preview) may request the same URL at
+	// the same time - only download it once
+	private fetchRemote(url: string): Promise<ArrayBuffer> {
+		let p = this.inflightFetches.get(url);
+		if (!p) {
+			p = requestUrl({ url, method: "GET" }).then(
+				(resp) => resp.arrayBuffer,
+			);
+			this.inflightFetches.set(url, p);
+			p.finally(() => this.inflightFetches.delete(url)).catch(
+				() => {},
+			);
+		}
+		return p;
+	}
+
+	private async writeCache(url: string, data: ArrayBuffer): Promise<void> {
+		try {
+			const path = this.cachePathForUrl(url);
+			if (!path) return;
+			const dir = path.split("/").slice(0, -1).join("/");
+			await this.ensureCacheDir(dir);
+			await this.app.vault.adapter.writeBinary(
+				path,
+				new Uint8Array(data),
+			);
+			// throttled enforcement: scanning the whole cache dir (with a
+			// stat per file) on every write would be far too expensive
+			const now = Date.now();
+			if (now - this.lastCacheEnforce > 60000) {
+				this.lastCacheEnforce = now;
+				this.enforceCacheLimit();
+			}
+		} catch (e) {
+			console.warn("[S3CACHE] write failed:", e);
+		}
+	}
+
+	private async readCache(url: string): Promise<ArrayBuffer | null> {
+		const path = this.cachePathForUrl(url);
+		if (!path) return null;
+		const adapter = this.app.vault.adapter;
+		try {
+			if (!(await adapter.exists(path))) return null;
+			return await adapter.readBinary(path);
+		} catch (e) {
+			return null;
+		}
+	}
+
+	private async removeCache(url: string): Promise<void> {
+		const path = this.cachePathForUrl(url);
+		if (!path) return;
+		try {
+			await this.app.vault.adapter.remove(path);
+		} catch (e) {
+			// ignore - may not exist
+		}
+	}
+
+	private async listCacheFiles(
+		dir: string,
+	): Promise<Array<{ path: string; size: number; mtime: number }>> {
+		const adapter = this.app.vault.adapter;
+		const out: Array<{ path: string; size: number; mtime: number }> = [];
+		let listed;
+		try {
+			listed = await adapter.list(dir);
+		} catch (e) {
+			return out;
+		}
+		for (const f of listed.files) {
+			try {
+				const stat = await adapter.stat(f);
+				out.push({
+					path: f,
+					size: stat?.size ?? 0,
+					mtime: stat?.mtime ?? 0,
+				});
+			} catch (e) {
+				// skip unreadable entries
+			}
+		}
+		for (const sub of listed.folders) {
+			out.push(...(await this.listCacheFiles(sub)));
+		}
+		return out;
+	}
+
+	private async enforceCacheLimit(): Promise<void> {
+		try {
+			const limit = (this.settings.cacheLimitMB || 500) * 1024 * 1024;
+			const watermark = Math.floor(limit * 0.9);
+			const files = await this.listCacheFiles(this.cacheDir);
+			let total = files.reduce((s, f) => s + f.size, 0);
+			if (total <= limit) return;
+			files.sort((a, b) => a.mtime - b.mtime);
+			const adapter = this.app.vault.adapter;
+			for (const f of files) {
+				if (total <= watermark) break;
+				try {
+					await adapter.remove(f.path);
+					total -= f.size;
+					console.log("[S3CACHE] evicted (LRU):", f.path);
+				} catch (e) {
+					// ignore
+				}
+			}
+			console.log(
+				"[S3CACHE] size after eviction:",
+				Math.round(total / 1024 / 1024),
+				"MB",
+			);
+		} catch (e) {
+			console.warn("[S3CACHE] enforceCacheLimit failed:", e);
+		}
+	}
+
+	private mimeFromUrl(url: string, fallback: string): string {
+		const ext = url.split("?")[0].split(".").pop()?.toLowerCase() || "";
+		const map: Record<string, string> = {
+			png: "image/png",
+			jpg: "image/jpeg",
+			jpeg: "image/jpeg",
+			gif: "image/gif",
+			webp: "image/webp",
+			svg: "image/svg+xml",
+			bmp: "image/bmp",
+			ico: "image/x-icon",
+			avif: "image/avif",
+			mp4: "video/mp4",
+			webm: "video/webm",
+			mov: "video/quicktime",
+			mkv: "video/x-matroska",
+			m4a: "audio/mp4",
+			mp3: "audio/mpeg",
+			wav: "audio/wav",
+			ogg: "audio/ogg",
+			flac: "audio/flac",
+			aac: "audio/aac",
+			pdf: "application/pdf",
+		};
+		return map[ext] || fallback;
+	}
+
+	private toDataUrl(buf: ArrayBuffer, mime: string): string {
+		return "data:" + mime + ";base64," + this.arrayBufferToBase64(buf);
+	}
+
+	private reachabilityCache = 0;
+	private reachabilityResult = false;
+
+	// fast connectivity probe (2.5s) so offline pastes fail over to the
+	// local staging path immediately instead of waiting for a ~15s TCP
+	// timeout from the S3 request
+	private async isRemoteReachable(): Promise<boolean> {
+		const now = Date.now();
+		if (now - this.reachabilityCache < 30000) {
+			return this.reachabilityResult;
+		}
+		this.reachabilityCache = now;
+		const base = this.settings.useCustomEndpoint
+			? this.settings.customEndpoint
+			: `https://s3.${this.settings.region}.amazonaws.com/`;
+		if (!base) {
+			this.reachabilityResult = false;
+			return false;
+		}
+		try {
+			const timeout = new Promise((_resolve, reject) => {
+				window.setTimeout(
+					() => reject(new Error("probe timeout")),
+					2500,
+				);
+			});
+			// throw:false - an HTTP error response (e.g. 403 AccessDenied
+			// for an unauthenticated HEAD on the bucket root) still proves
+			// the server is reachable; only a timeout means offline
+			await Promise.race([
+				requestUrl({ url: base, method: "HEAD", throw: false }),
+				timeout,
+			]);
+			this.reachabilityResult = true;
+		} catch (e) {
+			this.reachabilityResult = false;
+		}
+		return this.reachabilityResult;
+	}
+
+	////////////////////////////////////////////////////////////////////////////
+	// Attachment download: save dialog with path selection + rename
+	// (File System Access API; falls back to a blob download). Uses the
+	// offline disk cache first, so cached attachments download offline.
+	////////////////////////////////////////////////////////////////////////////
+
+	private async downloadAttachment(url: string, suggestedName?: string) {
+		const name =
+			suggestedName ||
+			decodeURIComponent(url.split("/").pop() || "attachment");
+		let writable: any = null;
+		try {
+			// Open the save dialog FIRST, while the user activation from
+			// the click is still valid - downloading a large file first
+			// would let the activation expire and make the picker throw.
+			if (
+				(window as any).showSaveFilePicker &&
+				typeof (window as any).showSaveFilePicker === "function"
+			) {
+				const handle = await (window as any).showSaveFilePicker({
+					suggestedName: name,
+				});
+				writable = await handle.createWritable();
+			}
+			let buf = await this.readCache(url);
+			if (!buf) {
+				buf = await this.fetchRemote(url);
+				// respect the "large files stay out of the local cache"
+				// policy (>500MB) even for explicit downloads
+				if (buf.byteLength <= 500 * 1024 * 1024) {
+					await this.writeCache(url, buf);
+				}
+			}
+			if (writable) {
+				await writable.write(buf);
+				await writable.close();
+				writable = null;
+				new Notice(`已保存: ${name}`);
+			} else {
+				const blob = new Blob([buf]);
+				const a = document.createElement("a");
+				a.href = URL.createObjectURL(blob);
+				a.download = name;
+				a.click();
+				window.setTimeout(
+					() => URL.revokeObjectURL(a.href),
+					60000,
+				);
+				new Notice(`已开始下载: ${name}`);
+			}
+		} catch (e) {
+			const err = e as Error;
+			if (writable) {
+				try {
+					await writable.close();
+				} catch (closeErr) {
+					// ignore
+				}
+			}
+			if (err.name === "AbortError") return; // user cancelled
+			console.error("[S3DL] download failed:", e);
+			new Notice(`下载失败: ${err.message}`, 5000);
+		}
+	}
+
+	private attachDownloadMenu(el: HTMLElement, url: string, name?: string) {
+		if (el.dataset.s3upDlMenu) return;
+		el.dataset.s3upDlMenu = "1";
+		el.addEventListener("contextmenu", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+			const menu = new Menu();
+			menu.addItem((item) =>
+				item
+					.setTitle("下载附件...")
+					.setIcon("download")
+					.onClick(() =>
+						this.downloadAttachment(url, name),
+					),
+			);
+			menu.showAtMouseEvent(e);
+		});
+	}
+
+	private async prefetchUrl(
+		url: string,
+	): Promise<"cached" | "too-large" | "failed"> {
+		const path = this.cachePathForUrl(url);
+		if (!path) return "failed";
+		if (await this.app.vault.adapter.exists(path)) return "cached";
+		// files above 500MB (typically videos) stay online-only
+		try {
+			const head = await requestUrl({
+				url,
+				method: "HEAD",
+				throw: false,
+			});
+			const size = parseInt(
+				head.headers["content-length"] || "0",
+				10,
+			);
+			if (size > 500 * 1024 * 1024) {
+				console.log(
+					"[S3CACHE] skip too-large file:",
+					size,
+					url.slice(0, 90),
+				);
+				return "too-large";
+			}
+		} catch (e) {
+			// HEAD failed - proceed with the download attempt
+		}
+		try {
+			const buf = await this.fetchRemote(url);
+			await this.writeCache(url, buf);
+			return "cached";
+		} catch (e) {
+			return "failed";
+		}
+	}
+
+	////////////////////////////////////////////////////////////////////////////
+	// Offline operations queue (pending uploads / deletions).
+	// Uploads are staged in vault:pending-uploads/ so they render natively
+	// and are backed up by LiveSync; deletions are just URLs. A unified
+	// retryer drains the queue with exponential backoff when online.
+	////////////////////////////////////////////////////////////////////////////
+
+	private pendingOps: Array<{
+		type: "upload" | "delete";
+		key?: string;
+		filename?: string;
+		vaultPath?: string;
+		thisType?: string;
+		contentType?: string;
+		originalName?: string;
+		url?: string;
+		queuedAt: number;
+		failCount: number;
+		nextAttempt: number;
+	}> = [];
+	private pendingOpsLoaded = false;
+	private retryingOps = false;
+
+	private get pendingOpsPath(): string {
+		return `${this.app.vault.configDir}/plugins/${this.manifest.id}/pending-ops.json`;
+	}
+
+	private async loadPendingOps(force = false): Promise<void> {
+		if (this.pendingOpsLoaded && !force) return;
+		this.pendingOps = [];
+		try {
+			const adapter = this.app.vault.adapter;
+			if (await adapter.exists(this.pendingOpsPath)) {
+				const text = await adapter.read(this.pendingOpsPath);
+				this.pendingOps = JSON.parse(text) || [];
+			}
+		} catch (e) {
+			console.warn("[S3OP] load failed:", e);
+			this.pendingOps = [];
+		}
+		this.pendingOpsLoaded = true;
+	}
+
+	private async savePendingOps(): Promise<void> {
+		try {
+			await this.app.vault.adapter.write(
+				this.pendingOpsPath,
+				JSON.stringify(this.pendingOps, null, 2),
+			);
+		} catch (e) {
+			console.warn("[S3OP] save failed:", e);
+		}
+	}
+
+	private async enqueueOp(op: {
+		type: "upload" | "delete";
+		key?: string;
+		filename?: string;
+		vaultPath?: string;
+		thisType?: string;
+		contentType?: string;
+		originalName?: string;
+		url?: string;
+		queuedAt: number;
+		failCount: number;
+		nextAttempt: number;
+	}): Promise<void> {
+		await this.loadPendingOps();
+		const dup = this.pendingOps.some(
+			(o) =>
+				o.type === op.type &&
+				(op.type === "delete"
+					? o.url === op.url
+					: o.filename === op.filename),
+		);
+		if (dup) return;
+		this.pendingOps.push(op);
+		await this.savePendingOps();
+	}
+
+	private async stagePendingUpload(opts: {
+		key: string;
+		filename: string;
+		data: ArrayBuffer;
+		thisType: string;
+		contentType: string;
+		originalName?: string;
+	}): Promise<void> {
+		const vaultPath = `pending-uploads/${opts.filename}`;
+		// make sure the staging folder exists before createBinary
+		if (!this.app.vault.getAbstractFileByPath("pending-uploads")) {
+			try {
+				await this.app.vault.createFolder("pending-uploads");
+			} catch (e) {
+				// may already exist (race)
+			}
+		}
+		const existing = this.app.vault.getAbstractFileByPath(vaultPath);
+		if (existing instanceof TFile) {
+			await this.app.vault.modifyBinary(
+				existing,
+				new Uint8Array(opts.data),
+			);
+		} else {
+			await this.app.vault.createBinary(
+				vaultPath,
+				new Uint8Array(opts.data),
+			);
+		}
+		await this.enqueueOp({
+			type: "upload",
+			key: opts.key,
+			filename: opts.filename,
+			vaultPath,
+			thisType: opts.thisType,
+			contentType: opts.contentType,
+			originalName: opts.originalName,
+			queuedAt: Date.now(),
+			failCount: 0,
+			nextAttempt: 0,
+		});
+		console.log("[S3OP] staged offline upload:", vaultPath);
+		new Notice(
+			"离线：附件已暂存本地，联网后自动上传",
+			5000,
+		);
+	}
+
+	private backoffMs(failCount: number): number {
+		const steps = [
+			60 * 1000,
+			5 * 60 * 1000,
+			30 * 60 * 1000,
+			2 * 3600 * 1000,
+			24 * 3600 * 1000,
+		];
+		return steps[Math.min(Math.max(failCount - 1, 0), steps.length - 1)];
+	}
+
+	private async vaultContainsString(needle: string): Promise<boolean> {
+		for (const f of this.app.vault.getMarkdownFiles()) {
+			try {
+				if ((await this.app.vault.cachedRead(f)).includes(needle)) {
+					return true;
+				}
+			} catch (e) {
+				// skip unreadable notes
+			}
+		}
+		return false;
+	}
+
+	private async rewritePendingReferences(
+		vaultPath: string,
+		finalInsert: string,
+	): Promise<void> {
+		const esc = vaultPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		const wikiRe = new RegExp(`!\\[\\[\\s*${esc}(\\s*\\|[^\\]]*)?\\]\\]`, "g");
+		const mdRe = new RegExp(`!\\[([^\\]]*)\\]\\([^)]*${esc}[^)]*\\)`, "g");
+		for (const f of this.app.vault.getMarkdownFiles()) {
+			try {
+				const content = await this.app.vault.read(f);
+				if (!content.includes(vaultPath)) continue;
+				const newContent = content
+					.replace(wikiRe, finalInsert)
+					.replace(mdRe, finalInsert);
+				if (newContent !== content) {
+					await this.app.vault.process(f, () => newContent);
+					console.log("[S3OP] rewrote references in:", f.path);
+				}
+			} catch (e) {
+				console.warn("[S3OP] rewrite failed:", f.path, e);
+			}
+		}
+	}
+
+	private async retryPendingOps(): Promise<void> {
+		if (this.retryingOps || !this.s3) return;
+		this.retryingOps = true;
+		try {
+			await this.loadPendingOps();
+			if (this.pendingOps.length === 0) return;
+			const now = Date.now();
+			let changed = false;
+			for (const op of [...this.pendingOps]) {
+				if (op.nextAttempt && op.nextAttempt > now) continue;
+				const idx = this.pendingOps.indexOf(op);
+				try {
+					if (op.type === "delete" && op.url) {
+						// re-check: the link may have been restored while
+						// offline - in that case drop the deletion
+						if (await this.vaultContainsString(op.url)) {
+							console.log(
+								"[S3OP] delete dropped, re-referenced:",
+								op.url.slice(0, 90),
+							);
+							if (idx >= 0) {
+								this.pendingOps.splice(idx, 1);
+								changed = true;
+							}
+							continue;
+						}
+						await this.deleteRemoteObject(op.url);
+						if (idx >= 0) {
+							this.pendingOps.splice(idx, 1);
+							changed = true;
+						}
+					} else if (
+						op.type === "upload" &&
+						op.vaultPath &&
+						op.filename
+					) {
+						const staged =
+							this.app.vault.getAbstractFileByPath(op.vaultPath);
+						if (!(staged instanceof TFile)) {
+							// staged file vanished - drop the op
+							if (idx >= 0) {
+								this.pendingOps.splice(idx, 1);
+								changed = true;
+							}
+							continue;
+						}
+						// the placeholder link may have been removed by
+						// the user - in that case drop the upload
+						if (
+							!(await this.vaultContainsString(op.vaultPath))
+						) {
+							await this.app.vault.delete(staged);
+							if (idx >= 0) {
+								this.pendingOps.splice(idx, 1);
+								changed = true;
+							}
+							console.log(
+								"[S3OP] upload dropped, unreferenced:",
+								op.filename,
+							);
+							continue;
+						}
+						const buf = await this.app.vault.readBinary(staged);
+						await this.s3.send(
+							new PutObjectCommand({
+								Bucket: this.settings.bucket,
+								Key: op.key || op.filename,
+								Body: new Uint8Array(buf),
+								ContentType:
+									op.contentType ||
+									this.mimeFromUrl(op.filename, ""),
+							}),
+						);
+						const finalUrl =
+							(this.settings.useCustomImageUrl
+								? this.settings.customImageUrl
+								: this.settings.imageUrlPath) +
+							(op.key || op.filename);
+						const finalInsert = wrapFileDependingOnType(
+							finalUrl,
+							op.thisType || "image",
+							"",
+							op.originalName,
+						);
+						await this.rewritePendingReferences(
+							op.vaultPath,
+							finalInsert,
+						);
+						await this.app.vault.delete(staged);
+						if (idx >= 0) {
+							this.pendingOps.splice(idx, 1);
+							changed = true;
+						}
+						console.log("[S3OP] uploaded:", op.key || op.filename);
+						new Notice(
+							`已补传: ${op.key || op.filename}`,
+							5000,
+						);
+					}
+				} catch (e) {
+					op.failCount = (op.failCount || 0) + 1;
+					op.nextAttempt = Date.now() + this.backoffMs(op.failCount);
+					console.warn("[S3OP] retry failed:", e);
+				}
+			}
+			if (changed) await this.savePendingOps();
+		} finally {
+			this.retryingOps = false;
+		}
 	}
 
 	async onload() {
@@ -1341,6 +2241,137 @@ export default class S3UploaderPlugin extends Plugin {
 			},
 		});
 
+		this.addCommand({
+			id: "cache-current-note",
+			name: "Cache attachments of the current note for offline use",
+			editorCallback: async () => {
+				const file = this.app.workspace.getActiveFile();
+				if (!file) {
+					new Notice("No active file");
+					return;
+				}
+				const content = await this.app.vault.read(file);
+				const urls = this.extractManagedUrls(content);
+				if (urls.length === 0) {
+					new Notice("当前笔记没有远程附件");
+					return;
+				}
+				let ok = 0;
+				let skipped = 0;
+				for (const u of urls) {
+					const r = await this.prefetchUrl(u);
+					if (r === "cached") ok++;
+					else if (r === "too-large") skipped++;
+					else console.warn("[S3CACHE] prefetch failed:", u);
+				}
+				let msg = `离线缓存完成: ${ok}/${urls.length}`;
+				if (skipped > 0) {
+					msg += `；${skipped} 个超大文件(>500MB)不缓存，仅在线可看`;
+				}
+				new Notice(msg, 6000);
+			},
+		});
+
+		this.addCommand({
+			id: "cache-all-attachments",
+			name: "Cache all remote attachments in the vault",
+			callback: async () => {
+				const urls = new Set<string>();
+				for (const f of this.app.vault.getMarkdownFiles()) {
+					try {
+						for (const u of this.extractManagedUrls(
+							await this.app.vault.cachedRead(f),
+						)) {
+							urls.add(u);
+						}
+					} catch (e) {
+						// skip unreadable notes
+					}
+				}
+				if (urls.size === 0) {
+					new Notice("库中没有远程附件");
+					return;
+				}
+				const total = urls.size;
+				let done = 0;
+				let skippedLarge = 0;
+				new Notice(`开始缓存 ${total} 个远程附件...`);
+				for (const u of urls) {
+					const r = await this.prefetchUrl(u);
+					if (r === "too-large") skippedLarge++;
+					else if (r === "failed") {
+						console.warn("[S3CACHE] prefetch failed:", u);
+					}
+					done++;
+					if (done % 20 === 0) {
+						new Notice(`缓存进度: ${done}/${total}`);
+					}
+				}
+				let msg = `全库离线缓存完成: ${done}/${total}`;
+				if (skippedLarge > 0) {
+					msg += `；${skippedLarge} 个超大文件(>500MB)不缓存，仅在线可看`;
+				}
+				new Notice(msg, 8000);
+			},
+		});
+
+		this.addCommand({
+			id: "clear-attachment-cache",
+			name: "Clear the offline attachment cache",
+			callback: async () => {
+				try {
+					await this.app.vault.adapter.rmdir(this.cacheDir, true);
+					this.mediaUrlCache.clear();
+					new Notice("离线缓存已清空");
+				} catch (e) {
+					new Notice(`清空缓存失败: ${(e as Error).message}`);
+				}
+			},
+		});
+
+		this.addCommand({
+			id: "retry-pending-ops",
+			name: "Retry pending remote operations now",
+			callback: async () => {
+				await this.loadPendingOps(true);
+				if (this.pendingOps.length === 0) {
+					new Notice("离线队列为空");
+					return;
+				}
+				new Notice(`开始处理 ${this.pendingOps.length} 个离线操作...`);
+				await this.retryPendingOps();
+			},
+		});
+
+		this.addCommand({
+			id: "clear-pending-ops",
+			name: "Clear pending operations and local staging files",
+			callback: async () => {
+				this.pendingOps = [];
+				this.pendingOpsLoaded = true;
+				await this.savePendingOps();
+				const folder =
+					this.app.vault.getAbstractFileByPath("pending-uploads");
+				if (folder) {
+					await this.app.vault.delete(folder, true);
+				}
+				new Notice("离线队列与暂存文件已清空");
+			},
+		});
+
+		// offline operations retry: on startup (delayed), every 5 minutes,
+		// and immediately when the network comes back online
+		window.setTimeout(() => this.retryPendingOps(), 15000);
+		this.registerInterval(
+			window.setInterval(
+				() => this.retryPendingOps(),
+				5 * 60 * 1000,
+			),
+		);
+		this.registerDomEvent(window, "online", () => {
+			this.retryPendingOps();
+		});
+
 		this.pasteFunction = (
 			event: ClipboardEvent | DragEvent,
 			editor: Editor,
@@ -1392,6 +2423,10 @@ export default class S3UploaderPlugin extends Plugin {
 				// Allow disabling this handler to prevent unwanted uploads from sync/external processes
 				if (this.settings.disableAutoUploadOnCreate) return;
 				if (!(file instanceof TFile)) return;
+				// never auto-upload our own offline staging files (e.g.
+				// synced to another device by LiveSync) - the offline ops
+				// queue handles them
+				if (file.path.startsWith("pending-uploads/")) return;
 				if (!file.path.match(/\.(jpg|jpeg|png|gif|webp)$/i)) return;
 
 				const activeView =
@@ -1908,6 +2943,24 @@ class S3UploaderSettingTab extends PluginSettingTab {
 			});
 
 		new Setting(containerEl)
+			.setName("Offline cache size limit (MB)")
+			.setDesc(
+				"Downloaded attachments are cached on disk for offline viewing. When the cache exceeds this limit, the least recently used files are evicted (down to 90% of the limit). The cache is never synced by LiveSync.",
+			)
+			.addText((text) =>
+				text
+					.setPlaceholder("1024")
+					.setValue(String(this.plugin.settings.cacheLimitMB))
+					.onChange(async (value) => {
+						const n = parseInt(value, 10);
+						if (!isNaN(n) && n > 0) {
+							this.plugin.settings.cacheLimitMB = n;
+							await this.plugin.saveSettings();
+						}
+					}),
+			);
+
+		new Setting(containerEl)
 			.setName("Ignore Pattern")
 			.setDesc(
 				"Glob pattern to ignore files/folders. Use * for any characters, ** for any path, ? for single character. Separate multiple patterns with commas. Example: 'private/*, **/drafts/**, temp*'",
@@ -1953,6 +3006,7 @@ const wrapFileDependingOnType = (
 	location: string,
 	type: string,
 	localBase: string,
+	displayName?: string,
 ) => {
 	const srcPrefix = localBase ? "file://" + localBase + "/" : "";
 
@@ -1971,13 +3025,16 @@ const wrapFileDependingOnType = (
 		// Rendered reliably in both reading mode and live preview via the
 		// pdfjs code block processor registered by this plugin
 		return "```pdfjs\n" + location + "\n```";
-	} else if (type === "ppt") {
-		return `<iframe
-	    src='https://view.officeapps.live.com/op/embed.aspx?src=${location}'
-	    width='100%' height='600px' frameborder='0'>
-	  </iframe>`;
 	} else {
-		throw new Error("Unknown file type");
+		// generic files (docs, sheets, archives, ...): plain link, no
+		// preview; right-click offers "download attachment". Square
+		// brackets in file names would break the markdown link syntax.
+		const name = (
+			displayName ||
+			location.split("/").pop() ||
+			"file"
+		).replace(/[[\]]/g, "");
+		return `[${name}](${location})`;
 	}
 };
 
