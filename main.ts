@@ -1349,14 +1349,22 @@ export default class S3UploaderPlugin extends Plugin {
 			}
 		}
 		// reverse diff: a URL that comes back after we deleted its remote
-		// object (e.g. the user undid the deletion) - restore the object
+		// object (e.g. the user unded the deletion) - restore the object
 		// from the local cache
 		for (const url of curUrls) {
-			if (
-				!prevUrls.includes(url) &&
-				this.deletedRemoteUrls.has(url)
-			) {
-				this.scheduleRemoteRestore(url);
+			if (!prevUrls.includes(url)) {
+				if (this.deletedRemoteUrls.has(url)) {
+					console.log(
+						"[S3RESTORE] candidate detected:",
+						url.slice(0, 90),
+					);
+					this.scheduleRemoteRestore(url);
+				} else {
+					console.log(
+						"[S3RESTORE] url came back but not deleted by us (skip):",
+						url.slice(0, 90),
+					);
+				}
 			}
 		}
 	}
@@ -1463,7 +1471,8 @@ export default class S3UploaderPlugin extends Plugin {
 						Bucket: this.settings.bucket,
 						Key: key,
 						Body: new Uint8Array(buf),
-						ContentType: this.mimeFromUrl(url, ""),
+						ContentType:
+							this.mimeFromUrl(url, "") || undefined,
 					}),
 				);
 				this.deletedRemoteUrls.delete(url);
