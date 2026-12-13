@@ -6,3 +6,46 @@ available in the app when your plugin is enabled.
 If your plugin does not need CSS, delete this file.
 
 */
+
+/* PDF.js inline viewer */
+
+.s3up-pdf-viewer {
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	margin: 0.5em 0;
+	padding: 6px 8px;
+	max-width: 100%;
+}
+
+.s3up-pdf-toolbar {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 6px;
+	font-size: 0.85em;
+	color: var(--text-muted);
+}
+
+.s3up-pdf-toolbar button {
+	cursor: pointer;
+	padding: 2px 10px;
+}
+
+.s3up-pdf-toolbar button:disabled {
+	opacity: 0.4;
+	cursor: default;
+}
+
+.s3up-pdf-pagelabel {
+	min-width: 4em;
+	text-align: center;
+}
+
+.s3up-pdf-page canvas {
+	display: block;
+	margin: 0 auto;
+}
+
+.s3up-pdf-page {
+	overflow-x: auto;
+}

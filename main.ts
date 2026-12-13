@@ -488,6 +488,638 @@ export default class S3UploaderPlugin extends Plugin {
 		}
 	}
 
+	////////////////////////////////////////////////////////////////////////////
+	// PDF.js inline preview
+	////////////////////////////////////////////////////////////////////////////
+
+	private pdfjsLoading: Promise<any> | null = null;
+	private pdfDocCache = new Map<string, any>();
+	private pdfObserver: MutationObserver | null = null;
+
+	private async ensurePdfJs(): Promise<any> {
+		if ((window as any).pdfjsLib) {
+			return (window as any).pdfjsLib;
+		}
+		if (!this.pdfjsLoading) {
+			this.pdfjsLoading = this.loadPdfJsInternal();
+		}
+		return this.pdfjsLoading;
+	}
+
+	private async loadPdfJsInternal(): Promise<any> {
+		const libDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}/libs/pdfjs`;
+		const adapter = this.app.vault.adapter;
+		const libPath = `${libDir}/pdf.min.js`;
+		const workerPath = `${libDir}/pdf.worker.min.js`;
+		try {
+			if (!(await adapter.exists(libPath))) {
+				await this.downloadPdfjs(libDir, libPath, workerPath);
+			}
+			const code = await adapter.read(libPath);
+			const fn = new Function("window", code + "\nreturn window.pdfjsLib;");
+			const lib = fn(window);
+			(window as any).pdfjsLib = lib;
+			const workerCode = await adapter.read(workerPath);
+			const uint8 = new TextEncoder().encode(workerCode);
+			let binary = "";
+			for (let i = 0; i < uint8.length; i++) {
+				binary += String.fromCharCode(uint8[i]);
+			}
+			lib.GlobalWorkerOptions.workerSrc =
+				"data:application/javascript;base64," + btoa(binary);
+			return lib;
+		} catch (e) {
+			this.pdfjsLoading = null;
+			throw e;
+		}
+	}
+
+	private async downloadPdfjs(
+		libDir: string,
+		libPath: string,
+		workerPath: string,
+	): Promise<void> {
+		const adapter = this.app.vault.adapter;
+		const version = "3.11.174";
+		const cdns = [
+			`https://cdn.jsdelivr.net/npm/pdfjs-dist@${version}/build`,
+			`https://registry.npmmirror.com/pdfjs-dist/${version}/files/build`,
+		];
+		const files: Array<[string, string]> = [
+			["pdf.min.js", libPath],
+			["pdf.worker.min.js", workerPath],
+		];
+		try {
+			await adapter.mkdir(libDir);
+		} catch (e) {
+			// ignore: adapter may create parent dirs automatically
+		}
+		for (const [name, dest] of files) {
+			if (await adapter.exists(dest)) continue;
+			let lastErr: unknown = null;
+			let done = false;
+			for (const cdn of cdns) {
+				try {
+					const resp = await requestUrl({ url: `${cdn}/${name}` });
+					if (resp.status >= 200 && resp.status < 300) {
+						await adapter.writeBinary(
+							dest,
+							new Uint8Array(resp.arrayBuffer),
+						);
+						done = true;
+						break;
+					}
+				} catch (e) {
+					lastErr = e;
+				}
+			}
+			if (!done) {
+				throw new Error(
+					`Failed to download PDF.js (${name}): ${lastErr}`,
+				);
+			}
+		}
+	}
+
+	private maybeRenderPdf(el: HTMLElement) {
+		if (el.closest(".s3up-pdf-viewer")) return;
+		const src =
+			el.getAttribute("src") || (el as HTMLImageElement).src || "";
+		if (/\.pdf(\?|#|$)/i.test(src)) {
+			console.log("[S3PDF] img match:", src.slice(0, 90));
+			this.renderPdfEmbed(el, src);
+		}
+	}
+
+	private maybeRenderPdfEmbedContainer(el: HTMLElement) {
+		if (
+			el.closest(".s3up-pdf-viewer") ||
+			el.querySelector(".s3up-pdf-viewer")
+		)
+			return;
+		const src = el.getAttribute("src") || "";
+		if (
+			/^https?:\/\//i.test(src) &&
+			/\.pdf(\?|#|$)/i.test(src) &&
+			!el.dataset.s3upPdf
+		) {
+			console.log("[S3PDF] embed-container match:", src.slice(0, 90));
+			this.renderPdfEmbed(el, src);
+		}
+	}
+
+	private mediaUrlCache = new Map<string, string>();
+
+	private cacheMediaUrl(url: string, value: string) {
+		if (this.mediaUrlCache.size > 10) {
+			const oldest = this.mediaUrlCache.keys().next().value;
+			if (oldest) this.mediaUrlCache.delete(oldest);
+		}
+		this.mediaUrlCache.set(url, value);
+	}
+
+	private maybeProxyMedia(el: HTMLMediaElement) {
+		const src = el.getAttribute("src") || "";
+		if (!/^https?:\/\//i.test(src)) return;
+		if (el.dataset.s3upMediaProxy) return;
+		el.dataset.s3upMediaProxy = "1";
+		const cached = this.mediaUrlCache.get(src);
+		if (cached) {
+			console.log("[S3PDF] media proxy cached hit:", src.slice(0, 90));
+			el.src = cached;
+			el.load?.();
+			return;
+		}
+		console.log("[S3PDF] media proxy start:", src.slice(0, 90));
+		const ext = src.split(".").pop()?.toLowerCase() || "";
+		const mimeMap: Record<string, string> = {
+			mp4: "video/mp4",
+			webm: "video/webm",
+			mov: "video/quicktime",
+			mkv: "video/x-matroska",
+			mp3: "audio/mpeg",
+			m4a: "audio/mp4",
+			wav: "audio/wav",
+			ogg: "audio/ogg",
+			flac: "audio/flac",
+			aac: "audio/aac",
+		};
+		requestUrl({ url: src, method: "GET" })
+			.then((resp) => {
+				const mime =
+					mimeMap[ext] ||
+					resp.headers["content-type"] ||
+					"application/octet-stream";
+				console.log(
+					"[S3PDF] media proxy done:",
+					resp.status,
+					resp.arrayBuffer.byteLength,
+					"bytes,",
+					mime,
+				);
+				const blob = new Blob([resp.arrayBuffer], { type: mime });
+				const objectUrl = URL.createObjectURL(blob);
+				this.cacheMediaUrl(src, objectUrl);
+				el.src = objectUrl;
+				el.load?.();
+			})
+			.catch((e) =>
+				console.error("[S3PDF] media proxy failed:", e),
+			);
+	}
+
+	private arrayBufferToBase64(buf: ArrayBuffer): string {
+		const bytes = new Uint8Array(buf);
+		let binary = "";
+		const chunk = 0x8000;
+		for (let i = 0; i < bytes.length; i += chunk) {
+			binary += String.fromCharCode.apply(
+				null,
+				Array.from(bytes.subarray(i, i + chunk)) as unknown as number[],
+			);
+		}
+		return btoa(binary);
+	}
+
+	private maybeProxyImage(img: HTMLImageElement) {
+		const src = img.getAttribute("src") || "";
+		if (!/^https?:\/\//i.test(src)) return;
+		if (img.dataset.s3upImgProxy) return;
+		img.dataset.s3upImgProxy = "1";
+		const cached = this.mediaUrlCache.get(src);
+		if (cached) {
+			img.src = cached;
+			return;
+		}
+		console.log("[S3PDF] img proxy start:", src.slice(0, 90));
+		requestUrl({ url: src, method: "GET" })
+			.then((resp) => {
+				const bytes = resp.arrayBuffer.byteLength;
+				if (bytes > 15 * 1024 * 1024) {
+					console.warn(
+						"[S3PDF] img too large to proxy:",
+						bytes,
+					);
+					return;
+				}
+				const mime = resp.headers["content-type"] || "image/png";
+				// CSP allows img-src app: data: - use a data URL
+				const dataUrl =
+					"data:" + mime + ";base64," + this.arrayBufferToBase64(resp.arrayBuffer);
+				this.cacheMediaUrl(src, dataUrl);
+				img.src = dataUrl;
+				console.log("[S3PDF] img proxy done:", bytes, "bytes");
+			})
+			.catch((e) =>
+				console.error("[S3PDF] img proxy failed:", e),
+			);
+	}
+
+	private swapVideoToIframe(el: HTMLVideoElement, src: string) {
+		console.log("[S3PDF] video -> streaming iframe:", src.slice(0, 90));
+		// A sandboxed iframe navigation is not subject to the page CSP, so
+		// the native Chromium media player streams the file with Range
+		// support (no full download needed before playback).
+		const iframe = document.createElement("iframe");
+		iframe.src = src;
+		iframe.setAttribute("allow", "autoplay; fullscreen");
+		iframe.setAttribute(
+			"style",
+			"width:100%;aspect-ratio:16/9;height:auto;border:0;border-radius:6px;max-width:900px;display:block;margin:0 auto;",
+		);
+		el.replaceWith(iframe);
+	}
+
+	private tryStreamVideo(el: HTMLVideoElement) {
+		const src =
+			el.getAttribute("src") ||
+			el.querySelector("source")?.getAttribute("src") ||
+			"";
+		if (!/^https?:\/\//i.test(src)) return;
+		if (el.dataset.s3upStream) return;
+		el.dataset.s3upStream = "1";
+		// Path A: keep the remote src and let the element stream natively.
+		// If the CSP (or anything else) blocks it, fall back to an iframe.
+		let settled = false;
+		const settle = (ok: boolean) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			el.removeEventListener("error", onError);
+			if (!ok && el.isConnected) {
+				this.swapVideoToIframe(el, src);
+			}
+		};
+		const onError = () => settle(false);
+		const timer = setTimeout(() => {
+			settle(el.readyState >= 2);
+		}, 4000);
+		el.addEventListener("error", onError);
+		el.addEventListener("loadeddata", () => settle(true), { once: true });
+		// trigger a load attempt in case the element was created before src
+		el.load?.();
+	}
+
+	private processDomRoot(root: HTMLElement) {
+		const seen = new Set<Element>();
+		const candidates: Element[] = [root];
+		for (const el of Array.from(
+			root.querySelectorAll("img, video, audio, [src], a[href]"),
+		)) {
+			candidates.push(el);
+		}
+		for (const el of candidates) {
+			if (seen.has(el)) continue;
+			seen.add(el);
+			const tag = el.tagName;
+			if (tag === "IMG") {
+				const src =
+					(el as HTMLImageElement).getAttribute("src") || "";
+				if (/\.pdf(\?|#|$)/i.test(src)) {
+					this.maybeRenderPdf(el as HTMLImageElement);
+				} else {
+					this.maybeProxyImage(el as HTMLImageElement);
+				}
+			} else if (tag === "VIDEO") {
+				this.tryStreamVideo(el as unknown as HTMLVideoElement);
+			} else if (tag === "AUDIO") {
+				this.maybeProxyMedia(el as unknown as HTMLMediaElement);
+			} else if (tag === "A") {
+				// Reading mode renders ![](http://.../x.pdf) as a plain link.
+				// Skip links inside our own viewer/fallback containers to
+				// avoid render -> insert link -> re-render infinite loops.
+				const anchor = el as HTMLAnchorElement;
+				if (anchor.closest(".s3up-pdf-viewer, .s3up-pdf-fallback"))
+					continue;
+				const href = anchor.getAttribute("href") || "";
+				if (
+					/^https?:\/\//i.test(href) &&
+					/\.pdf(\?|#|$)/i.test(href) &&
+					!anchor.dataset.s3upPdf
+				) {
+					console.log("[S3PDF] link match:", href.slice(0, 90));
+					this.renderPdfEmbed(anchor, href);
+				}
+			} else if (el.getAttribute("src")) {
+				this.maybeRenderPdfEmbedContainer(el as HTMLElement);
+			}
+		}
+	}
+
+	private scanPdfImgs() {
+		this.processDomRoot(document.body);
+	}
+
+	private setupPdfObserver() {
+		if (this.pdfObserver) return;
+		this.pdfObserver = new MutationObserver((mutations) => {
+			for (const m of mutations) {
+				for (const n of Array.from(m.addedNodes)) {
+					if (n.nodeType !== 1) continue;
+					const el = n as HTMLElement;
+					this.processDomRoot(el);
+				}
+			}
+		});
+		this.pdfObserver.observe(document.body, {
+			childList: true,
+			subtree: true,
+		});
+		const rescan = () => {
+			this.scanPdfImgs();
+			setTimeout(() => this.scanPdfImgs(), 500);
+			setTimeout(() => this.scanPdfImgs(), 3000);
+		};
+		rescan();
+		this.registerEvent(
+			this.app.workspace.on("active-leaf-change", rescan),
+		);
+		this.registerEvent(this.app.workspace.on("layout-change", rescan));
+	}
+
+	private async renderPdfEmbed(
+		mountPoint: HTMLElement,
+		source: string,
+		displayUrl?: string,
+	) {
+		const url = displayUrl || source;
+		const openUrl = url;
+		if (!url || mountPoint.dataset.s3upPdf) return;
+		mountPoint.dataset.s3upPdf = "1";
+		console.log(
+			"[S3PDF] render start:",
+			mountPoint.tagName,
+			source.slice(0, 90),
+		);
+
+		const wrap = document.createElement("div");
+		wrap.className = "s3up-pdf-viewer";
+
+		const toolbar = document.createElement("div");
+		toolbar.className = "s3up-pdf-toolbar";
+
+		const pageBox = document.createElement("div");
+		pageBox.className = "s3up-pdf-page";
+
+		try {
+			const lib = await this.ensurePdfJs();
+			let pdf = this.pdfDocCache.get(source);
+			if (!pdf) {
+				let data: ArrayBuffer;
+				if (/^blob:/i.test(source)) {
+					// Reading mode: Obsidian serves remote media as blob URLs.
+					const buf = await (await fetch(source)).arrayBuffer();
+					// Verify this blob actually holds a PDF (blob imgs can be
+					// ordinary remote images) - otherwise leave the img alone.
+					const head = new Uint8Array(buf).subarray(0, 5);
+					if (
+						head[0] !== 0x25 ||
+						head[1] !== 0x50 ||
+						head[2] !== 0x44 ||
+						head[3] !== 0x46
+					) {
+						return;
+					}
+					data = buf;
+				} else {
+					const resp = await requestUrl({ url: source, method: "GET" });
+					data = resp.arrayBuffer;
+				}
+				pdf = await lib.getDocument({
+					data: new Uint8Array(data),
+				}).promise;
+				if (!/^blob:/i.test(source)) {
+					if (this.pdfDocCache.size > 5) {
+						const oldest = this.pdfDocCache.keys().next().value;
+						if (oldest) this.pdfDocCache.delete(oldest);
+					}
+					this.pdfDocCache.set(source, pdf);
+				}
+			}
+
+			let pageNum = 1;
+			const totalPages = pdf.numPages as number;
+
+			const label = document.createElement("span");
+			label.className = "s3up-pdf-pagelabel";
+
+			const prevBtn = document.createElement("button");
+			prevBtn.textContent = "‹";
+			const nextBtn = document.createElement("button");
+			nextBtn.textContent = "›";
+
+			const openLink = document.createElement("a");
+			openLink.textContent = "↗";
+			openLink.href = openUrl;
+			openLink.title = "Open original PDF";
+
+			const updateLabel = () => {
+				label.textContent = `${pageNum} / ${totalPages}`;
+				prevBtn.disabled = pageNum <= 1;
+				nextBtn.disabled = pageNum >= totalPages;
+				zoomOutBtn.disabled = zoomIdx <= 0;
+				zoomInBtn.disabled = zoomIdx >= zoomLevels.length - 1;
+			};
+
+			const zoomLevels = [50, 75, 100, 150, 200];
+			let zoomIdx = 2;
+			const zoomOutBtn = document.createElement("button");
+			zoomOutBtn.textContent = "−";
+			zoomOutBtn.title = "Zoom out";
+			const zoomInBtn = document.createElement("button");
+			zoomInBtn.textContent = "+";
+			zoomInBtn.title = "Zoom in";
+
+			const renderPage = async () => {
+				const page = await pdf.getPage(pageNum);
+				const viewport = page.getViewport({ scale: 1.5 });
+				const canvas = document.createElement("canvas");
+				canvas.width = Math.floor(viewport.width);
+				canvas.height = Math.floor(viewport.height);
+				canvas.style.width = `${zoomLevels[zoomIdx]}%`;
+				canvas.style.height = "auto";
+				canvas.style.display = "block";
+				canvas.style.margin = "0 auto";
+				const ctx = canvas.getContext("2d");
+				if (!ctx) throw new Error("canvas 2d context unavailable");
+				await page.render({ canvasContext: ctx, viewport }).promise;
+				pageBox.empty();
+				pageBox.appendChild(canvas);
+				updateLabel();
+			};
+
+			zoomOutBtn.onclick = async () => {
+				if (zoomIdx > 0) {
+					zoomIdx--;
+					await renderPage();
+				}
+			};
+			zoomInBtn.onclick = async () => {
+				if (zoomIdx < zoomLevels.length - 1) {
+					zoomIdx++;
+					await renderPage();
+				}
+			};
+
+			prevBtn.onclick = async () => {
+				if (pageNum > 1) {
+					pageNum--;
+					await renderPage();
+				}
+			};
+			nextBtn.onclick = async () => {
+				if (pageNum < totalPages) {
+					pageNum++;
+					await renderPage();
+				}
+			};
+
+			toolbar.appendChild(prevBtn);
+			toolbar.appendChild(label);
+			toolbar.appendChild(nextBtn);
+			toolbar.appendChild(zoomOutBtn);
+			toolbar.appendChild(zoomInBtn);
+			toolbar.appendChild(openLink);
+			wrap.appendChild(toolbar);
+			wrap.appendChild(pageBox);
+
+			if (
+				mountPoint.tagName === "IMG" ||
+				mountPoint.tagName === "A" ||
+				mountPoint.tagName === "IFRAME"
+			) {
+				mountPoint.replaceWith(wrap);
+			} else {
+				mountPoint.empty();
+				mountPoint.appendChild(wrap);
+			}
+			// Embed containers (e.g. .image-wrapper) collapse to zero width
+			// once their img is replaced; the 1s self-check + rescue below
+			// handles that in-place. Here we only clear inline size limits -
+			// do NOT replace containers during rendering: post-processor
+			// elements may still be detached, and CM6 widgets must not be
+			// restructured from the render path.
+			const embedHost = wrap.closest(
+				".internal-embed, .image-embed, .external-embed, .image-wrapper, .media-embed",
+			) as HTMLElement | null;
+			if (embedHost) {
+				embedHost.style.width = "";
+				embedHost.style.maxWidth = "";
+				embedHost.style.height = "";
+				embedHost.style.maxHeight = "";
+			}
+			wrap.style.width = "100%";
+			wrap.style.display = "block";
+			wrap.style.minHeight = "60px";
+			await renderPage();
+			console.log("[S3PDF] render OK:", url.slice(0, 90));
+			// self-check one second later: is the mounted view actually
+			// visible? If not, rescue it by moving it to the nearest
+			// visible block ancestor.
+			const wrapRef = wrap;
+			const selfCheck = (attemptRescue: boolean) => {
+				const rect = wrapRef.getBoundingClientRect();
+				if (rect.width > 10 && rect.height > 10) {
+					console.log(
+						"[S3PDF] self-check OK:",
+						Math.round(rect.width),
+						"x",
+						Math.round(rect.height),
+					);
+					return;
+				}
+				const parent = wrapRef.parentElement;
+				const parentDisplay = parent
+					? getComputedStyle(parent).display
+					: "none";
+				console.log(
+					"[S3PDF] self-check FAIL:",
+					JSON.stringify({
+						connected: wrapRef.isConnected,
+						rect: [
+							Math.round(rect.width),
+							Math.round(rect.height),
+						],
+						parent: parent
+							? parent.tagName + "." + parent.className
+							: null,
+						parentDisplay,
+					}),
+				);
+				if (attemptRescue) {
+					// preferred: replace the nearest zero-sized host in
+					// place (e.g. a collapsed .image-wrapper) so the view
+					// stays at its original position in the note
+					let zeroHost: HTMLElement | null = null;
+					let host: HTMLElement | null = wrapRef.parentElement;
+					while (host && host !== document.body) {
+						if (
+							host.offsetWidth < 10 ||
+							host.offsetHeight < 10
+						) {
+							zeroHost = host;
+							break;
+						}
+						host = host.parentElement;
+					}
+					if (zeroHost) {
+						console.log(
+							"[S3PDF] rescue: replacing zero-sized host",
+							zeroHost.tagName,
+							zeroHost.className,
+						);
+						zeroHost.replaceWith(wrapRef);
+						setTimeout(() => selfCheck(false), 500);
+						return;
+					}
+					let anchor: HTMLElement | null = null;
+					host = wrapRef.parentElement;
+					while (host && host !== document.body) {
+						if (
+							host.offsetWidth > 10 &&
+							host.offsetHeight > 10
+						) {
+							anchor = host;
+							break;
+						}
+						host = host.parentElement;
+					}
+					if (anchor && wrapRef.parentElement !== anchor) {
+						console.log(
+							"[S3PDF] rescue: moving viewer into",
+							anchor.tagName,
+							anchor.className,
+						);
+						anchor.appendChild(wrapRef);
+						setTimeout(() => selfCheck(false), 500);
+					} else if (!anchor) {
+						console.error(
+							"[S3PDF] rescue failed: no visible ancestor",
+						);
+						new Notice(
+							"PDF 视图不可见且找不到可见容器，请发送控制台 [S3PDF] 日志",
+							8000,
+						);
+					}
+				}
+			};
+			setTimeout(() => selfCheck(true), 1000);
+		} catch (e) {
+			console.error("[S3ImageUploader] PDF render failed:", e);
+			const box = document.createElement("p");
+			box.className = "s3up-pdf-fallback";
+			const a = document.createElement("a");
+			a.href = url;
+			a.textContent = url;
+			box.appendChild(a);
+			if (mountPoint.tagName === "IMG" || mountPoint.tagName === "A") {
+				mountPoint.replaceWith(box);
+			} else {
+				mountPoint.appendChild(box);
+			}
+		}
+	}
+
 	async onload() {
 		await this.loadSettings();
 
@@ -495,6 +1127,71 @@ export default class S3UploaderPlugin extends Plugin {
 		this.addSettingTab(new S3UploaderSettingTab(this.app, this));
 
 		this.createS3Client();
+
+		// Inline PDF preview: replace ![](http://.../x.pdf) embeds with a
+		// PDF.js rendered viewer (works offline, no Google dependency).
+		// Reading mode goes through the post processor, while live preview
+		// embeds are caught by a MutationObserver.
+		this.registerMarkdownPostProcessor(async (el, ctx) => {
+			const imgs = Array.from(el.querySelectorAll("img"));
+			const links = Array.from(el.querySelectorAll("a[href]"));
+			const media = Array.from(el.querySelectorAll("video, audio"));
+			if (imgs.length + links.length + media.length > 0) {
+				console.log(
+					"[S3PDF] postproc:",
+					el.tagName,
+					"imgs:",
+					imgs.length,
+					"links:",
+					links.length,
+					"media:",
+					media.length,
+				);
+			}
+			// covers: http pdf imgs, video/audio proxy, internal-embed src
+			this.processDomRoot(el as unknown as HTMLElement);
+			// Reading mode: Obsidian rewrites remote media to blob: URLs, so
+			// recover the real PDF URL from the note source (CloudAttach-style)
+			// and render from the blob data directly.
+			const blobImgs = imgs.filter(
+				(img) =>
+					!img.closest(".s3up-pdf-viewer") &&
+					(img.getAttribute("src") || "").startsWith("blob:"),
+			);
+			if (blobImgs.length === 0 || !ctx.sourcePath) return;
+			const file = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
+			if (!file || !(file instanceof TFile)) return;
+			const content = await this.app.vault.cachedRead(file);
+			const pdfUrls: string[] = [];
+			const re = /!?\[([^\]]*)\]\(([^)\s]+)\)/gi;
+			let m: RegExpExecArray | null;
+			while ((m = re.exec(content)) !== null) {
+				if (/\.pdf(\?|#|$)/i.test(m[2])) {
+					pdfUrls.push(m[2]);
+				}
+			}
+			blobImgs.forEach((img, idx) => {
+				if (idx < pdfUrls.length) {
+					this.renderPdfEmbed(
+						img as HTMLImageElement,
+						img.getAttribute("src") || "",
+						pdfUrls[idx],
+					);
+				}
+			});
+		});
+		this.setupPdfObserver();
+
+		// Reliable PDF embed in both reading mode and live preview:
+		// ```pdfjs
+		// http://host/bucket/path/file.pdf
+		// ```
+		this.registerMarkdownCodeBlockProcessor("pdfjs", (source, el) => {
+			const url = source.trim();
+			if (/^https?:\/\//i.test(url) && /\.pdf(\?|#|$)/i.test(url)) {
+				this.renderPdfEmbed(el, url);
+			}
+		});
 
 		this.addCommand({
 			id: "upload-image",
@@ -1081,16 +1778,18 @@ const wrapFileDependingOnType = (
 	if (type === "image") {
 		return `![image](${location})`;
 	} else if (type === "video") {
-		return `<video src="${srcPrefix}${location}" controls />`;
+		// rendered as a native <video> first; the plugin's renderer swaps it
+		// to a streaming iframe automatically if the remote src is blocked
+		return `<video src="${srcPrefix}${location}" controls></video>`;
 	} else if (type === "audio") {
 		return `<audio src="${srcPrefix}${location}" controls />`;
 	} else if (type === "pdf") {
 		if (localBase) {
 			throw new Error("PDFs cannot be embedded in local mode");
 		}
-		return `<iframe frameborder=0 border=0 width=100% height=800
-		src="https://docs.google.com/viewer?embedded=true&url=${location}?raw=true">
-		</iframe>`;
+		// Rendered reliably in both reading mode and live preview via the
+		// pdfjs code block processor registered by this plugin
+		return "```pdfjs\n" + location + "\n```";
 	} else if (type === "ppt") {
 		return `<iframe
 	    src='https://view.officeapps.live.com/op/embed.aspx?src=${location}'
