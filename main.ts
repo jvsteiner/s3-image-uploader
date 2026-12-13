@@ -24,7 +24,7 @@ import {
 } from "@smithy/fetch-http-handler";
 
 import { filesize } from "filesize";
-import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+import { S3Client, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import imageCompression from "browser-image-compression";
 import { minimatch } from "minimatch";
 
@@ -65,6 +65,7 @@ interface S3UploaderSettings {
 	maxImageWidthOrHeight: number;
 	ignorePattern: string;
 	disableAutoUploadOnCreate: boolean;
+	deleteRemoteFilesOnLinkRemoval: boolean;
 }
 
 const DEFAULT_SETTINGS: S3UploaderSettings = {
@@ -94,6 +95,7 @@ const DEFAULT_SETTINGS: S3UploaderSettings = {
 	maxImageWidthOrHeight: 4096,
 	ignorePattern: "",
 	disableAutoUploadOnCreate: false,
+	deleteRemoteFilesOnLinkRemoval: true,
 };
 
 export default class S3UploaderPlugin extends Plugin {
@@ -354,7 +356,7 @@ export default class S3UploaderPlugin extends Plugin {
 				image: "images",
 				video: "videos",
 				audio: "audio",
-				pdf: "docs",
+				pdf: "pdfs",
 				ppt: "docs",
 			};
 			const typeFolder = typeFolderMap[thisType] ?? "files";
@@ -1120,6 +1122,135 @@ export default class S3UploaderPlugin extends Plugin {
 		}
 	}
 
+	////////////////////////////////////////////////////////////////////////////
+	// Remote file deletion when links/notes are removed
+	////////////////////////////////////////////////////////////////////////////
+
+	private contentSnapshot = new Map<string, string>();
+	private pendingDeletes = new Map<string, ReturnType<typeof setTimeout>>();
+
+	private managedUrlPrefixes(): string[] {
+		const prefixes: string[] = [];
+		for (const base of [
+			this.settings.imageUrlPath,
+			this.settings.customImageUrl,
+			this.settings.customEndpoint
+				? this.settings.customEndpoint.replace(/\/?$/, "/") +
+					this.settings.bucket +
+					"/"
+				: "",
+		]) {
+			if (base && !prefixes.includes(base)) prefixes.push(base);
+		}
+		return prefixes;
+	}
+
+	private extractManagedUrls(content: string): string[] {
+		const urls: string[] = [];
+		const prefixes = this.managedUrlPrefixes();
+		if (prefixes.length === 0) return urls;
+		const re = /https?:\/\/[^\s)"'<>`]+/gi;
+		let m: RegExpExecArray | null;
+		while ((m = re.exec(content)) !== null) {
+			let u = m[0].replace(/[.,;:!?)\]]+$/, "");
+			if (u.includes("?")) u = u.split("?")[0];
+			if (
+				prefixes.some((p) => u.startsWith(p)) &&
+				!urls.includes(u)
+			) {
+				urls.push(u);
+			}
+		}
+		return urls;
+	}
+
+	private resolveRemoteKey(url: string): string | null {
+		for (const base of this.managedUrlPrefixes()) {
+			if (url.startsWith(base)) {
+				return decodeURIComponent(url.slice(base.length));
+			}
+		}
+		return null;
+	}
+
+	private async checkRemovedLinks(file: TFile) {
+		const content = await this.app.vault.read(file);
+		const prev = this.contentSnapshot.get(file.path);
+		this.contentSnapshot.set(file.path, content);
+		if (prev === undefined) return; // first snapshot only
+		if (!this.settings.deleteRemoteFilesOnLinkRemoval) return;
+		if (content === prev) return;
+		const prevUrls = this.extractManagedUrls(prev);
+		const curUrls = new Set(this.extractManagedUrls(content));
+	 for (const url of prevUrls) {
+			if (!curUrls.has(url)) {
+				this.scheduleRemoteDelete(url);
+			}
+		}
+	}
+
+	private snapshotFileContent(file: TFile) {
+		this.app.vault.read(file).then((content) => {
+			if (!this.contentSnapshot.has(file.path)) {
+				this.contentSnapshot.set(file.path, content);
+			}
+		});
+	}
+
+	private handleFileRemoved(file: TFile) {
+		if (!this.settings.deleteRemoteFilesOnLinkRemoval) return;
+		const content = this.contentSnapshot.get(file.path);
+		if (!content) return;
+		this.contentSnapshot.delete(file.path);
+		for (const url of this.extractManagedUrls(content)) {
+			this.scheduleRemoteDelete(url);
+		}
+	}
+
+	private scheduleRemoteDelete(url: string) {
+		if (this.pendingDeletes.has(url)) return;
+		console.log("[S3DEL] scheduled (10s grace):", url.slice(0, 90));
+		const timer = setTimeout(async () => {
+			this.pendingDeletes.delete(url);
+			try {
+				// re-check the whole vault: never delete a file that is
+				// still referenced by any other note
+				for (const f of this.app.vault.getMarkdownFiles()) {
+					const c = await this.app.vault.cachedRead(f);
+					if (c.includes(url)) {
+						console.log(
+							"[S3DEL] still referenced, skip:",
+							url.slice(0, 90),
+						);
+						return;
+					}
+				}
+				await this.deleteRemoteObject(url);
+			} catch (e) {
+				console.error("[S3DEL] failed:", e);
+				new Notice(`远程文件删除失败: ${(e as Error).message}`, 5000);
+			}
+		}, 10000);
+		this.pendingDeletes.set(url, timer);
+	}
+
+	private async deleteRemoteObject(url: string) {
+		if (!this.s3) throw new Error("S3 client not configured");
+		const key = this.resolveRemoteKey(url);
+		if (!key) {
+			console.log("[S3DEL] skip (not a managed url):", url.slice(0, 90));
+			return;
+		}
+		await this.s3.send(
+			new DeleteObjectCommand({
+				Bucket: this.settings.bucket,
+				Key: key,
+			}),
+		);
+		console.log("[S3DEL] deleted:", key);
+		new Notice(`已删除远程文件: ${key}`, 5000);
+	}
+
 	async onload() {
 		await this.loadSettings();
 
@@ -1219,6 +1350,38 @@ export default class S3UploaderPlugin extends Plugin {
 
 		this.registerEvent(
 			this.app.workspace.on("editor-paste", this.pasteFunction),
+		);
+
+		this.registerEvent(
+			this.app.workspace.on("editor-drop", this.pasteFunction),
+		);
+
+		// Remote file deletion sync: snapshot note contents so we can diff
+		// removed remote links, then delete the remote objects (with a
+		// whole-vault reference re-check to avoid deleting shared files).
+		this.registerEvent(
+			this.app.workspace.on("file-open", (file) => {
+				if (file instanceof TFile && file.extension === "md") {
+					this.snapshotFileContent(file);
+				}
+			}),
+		);
+		this.registerEvent(
+			this.app.vault.on("modify", (file) => {
+				if (file instanceof TFile && file.extension === "md") {
+					this.checkRemovedLinks(file);
+				}
+			}),
+		);
+		this.registerEvent(
+			this.app.vault.on("delete", (file) => {
+				if (file instanceof TFile) this.handleFileRemoved(file);
+			}),
+		);
+		this.registerEvent(
+			(this.app.vault as any).on("trash", (file: TFile) => {
+				this.handleFileRemoved(file);
+			}) as ReturnType<typeof this.app.vault.on>,
 		);
 		this.registerEvent(
 			this.app.workspace.on("editor-drop", this.pasteFunction),
@@ -1406,7 +1569,7 @@ class S3UploaderSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName("Bucket folder")
 			.setDesc(
-				"Optional folder in s3 bucket. Support the use of ${year}, ${month}, ${day}, ${basename} and ${type} variables. ${type} maps the file type to a folder: images, videos, audio, docs.",
+				"Optional folder in s3 bucket. Support the use of ${year}, ${month}, ${day}, ${basename} and ${type} variables. ${type} maps the file type to a folder: images, videos, audio, pdfs.",
 			)
 			.addText((text) =>
 				text
@@ -1722,6 +1885,24 @@ class S3UploaderSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.disableAutoUploadOnCreate)
 					.onChange(async (value) => {
 						this.plugin.settings.disableAutoUploadOnCreate = value;
+						await this.plugin.saveSettings();
+					});
+			});
+
+		new Setting(containerEl)
+			.setName("Delete remote files when links are removed")
+			.setDesc(
+				"When a remote link is deleted from a note (or the note itself is deleted), the remote object is deleted as well after a 10 second grace period. The whole vault is re-checked first, so files still referenced by other notes are kept. Undo within 10 seconds to keep the remote file.",
+			)
+			.addToggle((toggle) => {
+				toggle
+					.setValue(
+						this.plugin.settings
+							.deleteRemoteFilesOnLinkRemoval,
+					)
+					.onChange(async (value) => {
+						this.plugin.settings.deleteRemoteFilesOnLinkRemoval =
+							value;
 						await this.plugin.saveSettings();
 					});
 			});
