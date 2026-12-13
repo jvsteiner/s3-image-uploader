@@ -347,22 +347,33 @@ export default class S3UploaderPlugin extends Plugin {
 					folder = fm?.uploadFolder ?? this.settings.folder;
 				}
 
-				const currentDate = new Date();
+			const currentDate = new Date();
 
-				folder = folder
-					.replace("${year}", currentDate.getFullYear().toString())
-					.replace(
-						"${month}",
-						String(currentDate.getMonth() + 1).padStart(2, "0"),
-					)
-					.replace(
-						"${day}",
-						String(currentDate.getDate()).padStart(2, "0"),
-					)
-					.replace(
-						"${basename}",
-						noteFile.basename.replace(/ /g, "-"),
-					);
+			// Map file type to a folder name for the ${type} variable
+			const typeFolderMap: Record<string, string> = {
+				image: "images",
+				video: "videos",
+				audio: "audio",
+				pdf: "docs",
+				ppt: "docs",
+			};
+			const typeFolder = typeFolderMap[thisType] ?? "files";
+
+			folder = folder
+				.replace("${year}", currentDate.getFullYear().toString())
+				.replace(
+					"${month}",
+					String(currentDate.getMonth() + 1).padStart(2, "0"),
+				)
+				.replace(
+					"${day}",
+					String(currentDate.getDate()).padStart(2, "0"),
+				)
+				.replace(
+					"${basename}",
+					noteFile.basename.replace(/ /g, "-"),
+				)
+				.replace("${type}", typeFolder);
 
 				const key = folder ? `${folder}/${newFileName}` : newFileName;
 
@@ -698,7 +709,7 @@ class S3UploaderSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName("Bucket folder")
 			.setDesc(
-				"Optional folder in s3 bucket. Support the use of ${year}, ${month}, ${day} and ${basename} variables.",
+				"Optional folder in s3 bucket. Support the use of ${year}, ${month}, ${day}, ${basename} and ${type} variables. ${type} maps the file type to a folder: images, videos, audio, docs.",
 			)
 			.addText((text) =>
 				text
